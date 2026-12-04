@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+
+exec devcontainer build --docker-path podman --image-name "$ENV_IMAGE_NAME:$ENV_COMMIT_TAG" --push true

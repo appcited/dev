@@ -1,0 +1,20 @@
+{
+  description = "Development tools for the shared dev container";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs = { nixpkgs, ... }: {
+    devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+      in {
+        default = pkgs.mkShell {
+          packages = [
+            pkgs.nodejs_26
+            pkgs.devcontainer
+            pkgs.podman
+          ];
+        };
+      });
+  };
+}
