@@ -5,8 +5,9 @@
   },
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
   "workspaceFolder": "/workspace",
+  "runArgs": ["--userns=host"],
   "containerUser": "root",
-  "remoteUser": "dev",
+  "remoteUser": "root",
   "containerEnv": {
     "CONTAINER_HOST": "unix:///var/run/docker.sock"
   },

@@ -52,10 +52,13 @@ Add the following to each project's `.devcontainer/devcontainer.json`.
   "image": "ghcr.io/appcited/dev/devcontainer:latest",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
   "workspaceFolder": "/workspace",
+  "runArgs": ["--userns=host"],
   "mounts": [
     "source=dev-nix-store,target=/nix,type=volume"
   ]
 }
 ```
+
+The container runs as `root`. With rootless Podman, `--userns=host` maps the container's `root` to your host user, so files in the workspace stay owned by you and Podman never has to copy image layers to change their owner. With Docker, this is the default.
 
 Open the project root as a Dev Container to use the published image directly. The same `flake.nix`, `flake.lock`, and `.envrc` configure the project's toolchain in both the standalone container and the shared Dev workspace.
