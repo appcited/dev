@@ -8,8 +8,8 @@
 #   dev sync [dir...]         build the dev shells of all flakes below the dirs and update the shims
 set -euo pipefail
 
-DEV_SHIMS=${DEV_SHIMS:-/opt/dev/shims}
-DEV_STATE=${DEV_STATE:-/nix/var/dev}
+DEV_SHIMS=${DEV_SHIMS:-${XDG_DATA_HOME:-$HOME/.local/share}/dev/shims}
+DEV_STATE=${DEV_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/dev}
 # Bump to rebuild all cached dev shells after changing how they are written.
 DEV_FORMAT=1
 # Variables of the dev shell that are not passed on, as in nix develop.
@@ -206,22 +206,23 @@ cmd_which() {
 }
 
 cmd_sync() {
-    local dir flake
+    local dir flake failed=0
     local -a dirs=("$@")
+    local -A roots=()
     [[ ${#dirs[@]} -gt 0 ]] || dirs=("$PWD")
     for dir in "${dirs[@]}"; do
         dir=$(readlink -f "$dir")
-        if find_root "$dir"; then
-            find_cache
-            build_env
-        fi
+        find_root "$dir" && roots[$root]=1
         while read -r flake; do
-            root=${flake%/flake.nix}
-            find_cache
-            build_env
+            roots[${flake%/flake.nix}]=1
         done < <(find "$dir" -maxdepth 3 \( -name .git -o -name node_modules \) -prune -o -name flake.nix -print)
     done
+    # A broken flake must not keep the others from getting their shims.
+    for root in "${!roots[@]}"; do
+        (find_cache && build_env) || failed=1
+    done
     sync_shims
+    return "$failed"
 }
 
 if [[ ${0##*/} != dev ]]; then

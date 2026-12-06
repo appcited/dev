@@ -6,7 +6,7 @@ Clone each project directly into this directory. Open this directory as a Dev Co
 
 ## How it works
 
-The image puts `/opt/dev/shims` first in `PATH`. It holds one symlink per command that a known flake provides, all pointing to [dev](.devcontainer/bin/dev). Every process that starts a command by name finds its shim, whether it runs in an interactive shell, `sh -c`, an IDE extension, a VS Code task or CI. The shim
+The image puts `~/.local/share/dev/shims` of the user `dev` first in `PATH`. It holds one symlink per command that a known flake provides, all pointing to [dev](.devcontainer/bin/dev). Every process that starts a command by name finds its shim, whether it runs in an interactive shell, `sh -c`, an IDE extension, a VS Code task or CI. The shim
 
 1. looks for the nearest `flake.nix` above the working directory,
 2. loads the dev shell of that flake from a cache, building it with `nix print-dev-env` when `flake.lock` or a `*.nix` file next to `flake.nix` changed,
@@ -14,7 +14,13 @@ The image puts `/opt/dev/shims` first in `PATH`. It holds one symlink per comman
 
 The PATH of the command keeps the shims in front, so its child processes pick their dev shell again by their own working directory. Without a flake above the working directory, the command runs from the image's `PATH`.
 
-The cache lives in `/nix/var/dev` on the `dev-nix-store` volume and keeps a GC root per dev shell. Shims are created whenever a dev shell is built, and `dev sync` runs when the container starts.
+The cache lives in `~/.cache/dev` and keeps a GC root per dev shell. A new container starts with an empty cache, which rebuilds in seconds from the packages on the `dev-nix` volume. Shims are created whenever a dev shell is built, and `dev sync` runs when the container starts.
+
+## Container
+
+The image installs multi-user Nix without a nixpkgs channel, as flakes bring their own nixpkgs, through the local feature [nix](.devcontainer/features/nix). The feature starts the Nix daemon whenever the container starts. The Nix store lives on the `dev-nix` volume, so packages survive container rebuilds and are shared between all containers that use it.
+
+Commands run as the non-root user `dev`, who reaches the store through the daemon. The Dev Containers CLI maps `dev` to the owner of the workspace, so files in the workspace stay owned by you: with rootless Podman it passes `--userns=keep-id`, with Docker it changes the UID and GID of `dev`, e.g. to the runner user in CI.
 
 | Command | Purpose |
 | --- | --- |
@@ -65,11 +71,10 @@ Add the following to each project's `.devcontainer/devcontainer.json`.
 {
   "image": "ghcr.io/appcited/dev/devcontainer:latest",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
-  "workspaceFolder": "/workspace",
-  "runArgs": ["--userns=host"]
+  "workspaceFolder": "/workspace"
 }
 ```
 
-The image already brings the `dev-nix-store` volume and `dev sync` on start. The container runs as `root`. With rootless Podman, `--userns=host` maps the container's `root` to your host user, so files in the workspace stay owned by you and Podman never has to copy image layers to change their owner. With Docker, this is the default.
+The image already brings the user `dev`, the `dev-nix` volume and `dev sync` on start.
 
 Open the project root as a Dev Container to use the published image directly. The same `flake.nix` and `flake.lock` configure the project's toolchain in both the standalone container and the shared Dev workspace. In CI, run commands in the container directly, e.g. `runCmd: turbo ci` with `devcontainers/ci`.
