@@ -16,5 +16,5 @@ jobs:
           persist-credentials: false
       - uses: devcontainers/ci@v0.3
         with:
-          runCmd: direnv allow . && direnv exec . ./run/ci
+          runCmd: ./run/ci
           push: never

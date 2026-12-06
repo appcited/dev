@@ -21,7 +21,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: devcontainers/ci@v0.3
         with:
-          runCmd: direnv allow . && direnv exec . ./run/ci
+          runCmd: ./run/ci
           imageName: ghcr.io/appcited/dev/devcontainer
           imageTag: ${{ github.ref_name != 'latest' && format('{0},latest', github.ref_name) || 'latest' }}
           push: always

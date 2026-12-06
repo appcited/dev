@@ -4,19 +4,22 @@ FROM debian:13.8-slim
 ENV SHELL=/bin/bash
 SHELL ["/bin/bash", "-c"]
 
-# Install common tools and remove the package indexes.
+# Install common tools and remove the package indexes. jq parses dev shells for the shims.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        direnv \
         git \
+        jq \
         openssh-client \
         procps \
     && rm -rf /var/lib/apt/lists/*
 
-# Load Bash startup scripts in interactive shells.
-COPY .bashrc.d/ /root/.bashrc.d/
-RUN printf '\n%s\n' 'source "$HOME/.bashrc.d/init.bash"' >> /root/.bashrc
+# Run commands through shims that pick the dev shell of the nearest flake.nix above the working
+# directory, so every process gets it, whether started from a shell, an IDE or CI. Also expose the
+# system-wide Nix profile.
+COPY bin/dev /opt/dev/bin/dev
+RUN mkdir -p /opt/dev/shims
+ENV PATH="/opt/dev/shims:/opt/dev/bin:/nix/var/nix/profiles/default/bin:${PATH}"
 
-# Expose the system-wide Nix profile to IDE tasks as well as shells.
-ENV PATH="/nix/var/nix/profiles/default/bin:${PATH}"
+# Login shells reset PATH in /etc/profile, so add the shims and Nix again.
+COPY profile.d/dev.sh /etc/profile.d/dev.sh

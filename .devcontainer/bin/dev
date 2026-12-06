@@ -1,0 +1,235 @@
+#!/bin/bash
+# Runs commands with the dev shell of the nearest flake.nix above the working directory.
+#
+# Called through a symlink in the shim directory, it runs the command of the same name.
+# Called as "dev", it offers these subcommands:
+#   dev exec <cmd> [args...]  run any command with the dev shell of the working directory
+#   dev which <cmd>           print the executable a shim would run in the working directory
+#   dev sync [dir...]         build the dev shells of all flakes below the dirs and update the shims
+set -euo pipefail
+
+DEV_SHIMS=${DEV_SHIMS:-/opt/dev/shims}
+DEV_STATE=${DEV_STATE:-/nix/var/dev}
+# Bump to rebuild all cached dev shells after changing how they are written.
+DEV_FORMAT=1
+# Variables of the dev shell that are not passed on, as in nix develop.
+DEV_IGNORED_VARS="BASHOPTS HOME NIX_BUILD_TOP NIX_ENFORCE_PURITY NIX_LOG_FD NIX_REMOTE OLDPWD PATH PPID PWD SHELL SHELLOPTS SHLVL SSL_CERT_FILE TEMP TEMPDIR TERM TMP TMPDIR TZ UID"
+
+die() {
+    echo "dev: $*" >&2
+    exit 1
+}
+
+# Prints the entries of the colon-separated list $1 that are not in the list $2.
+path_without() {
+    local entry
+    local -a entries=() kept=()
+    local -A removed=()
+    IFS=: read -ra entries <<<"$2"
+    for entry in "${entries[@]}"; do
+        removed[$entry]=1
+    done
+    IFS=: read -ra entries <<<"$1"
+    for entry in "${entries[@]}"; do
+        [[ -n $entry && -z ${removed[$entry]-} ]] && kept+=("$entry")
+    done
+    (IFS=:; echo "${kept[*]}")
+}
+
+# The PATH the command will run with, without the dev shell of a parent process. The script itself
+# runs without the shims, so its own commands never call back into a shim.
+DEV_PATH=$(path_without "$PATH" "${DEV_FLAKE_PATH-}")
+PATH=$(path_without "$DEV_PATH" "$DEV_SHIMS")
+
+# Sets root to the nearest directory above $1 that contains a flake.nix.
+find_root() {
+    root=$1
+    while [[ ! -f $root/flake.nix ]]; do
+        [[ $root == / ]] && return 1
+        root=${root%/*}
+        root=${root:-/}
+    done
+}
+
+# Sets cache to the path prefix of the cached dev shell of the flake at $root, keyed by a hash of
+# the files that define the flake.
+find_cache() {
+    local hash
+    local -a files=("$root"/*.nix)
+    [[ -f $root/flake.lock ]] && files+=("$root/flake.lock")
+    hash=$({ echo "$DEV_FORMAT"; cat -- "${files[@]}"; } | sha256sum)
+    state_dir=$DEV_STATE/roots/${root//\//%}
+    cache=$state_dir/${hash%% *}
+}
+
+# Builds the dev shell of the flake at $root into $cache unless it is cached:
+#   $cache.env     its PATH and the names of its variables, followed by export statements of these
+#   $cache.bins    commands of its packages, which get shims
+#   $cache.gcroot  GC root that keeps the dev shell and its dependencies in the store
+build_env() {
+    local lock tmp
+    [[ -f $cache.env ]] && return
+    mkdir -p "$state_dir"
+    exec {lock}>"$state_dir/lock"
+    flock "$lock"
+    if [[ -f $cache.env ]]; then
+        exec {lock}>&-
+        return
+    fi
+
+    echo "dev: building the dev shell of $root" >&2
+    tmp=$(mktemp -d)
+    if ! nix print-dev-env --json --profile "$tmp/profile" "$root" >"$tmp/env.json"; then
+        rm -rf "$tmp"
+        die "failed to build the dev shell of $root"
+    fi
+    jq -r --arg ignored "$DEV_IGNORED_VARS" '
+        ($ignored | split(" ")) as $ignored
+        | [.variables | to_entries[] | select(.value.type == "exported" and (.key as $k | $ignored | index($k) | not))] as $vars
+        | "DEV_NEXT_PATH=\(.variables.PATH.value | @sh)",
+          "DEV_NEXT_VARS=\([$vars[].key] | join(" ") | @sh)",
+          ($vars[] | "export \(.key)=\(.value.value | @sh)")
+    ' "$tmp/env.json" >"$tmp/env"
+    # The packages of the dev shell come before the stdenv tools in its PATH.
+    jq -r '
+        (.variables.PATH.value | split(":")) as $path
+        | ([.variables.initialPath.value, .variables.defaultNativeBuildInputs.value]
+            | map(. // "" | split(" ")[] | select(. != "") | . + "/bin")) as $stdenv
+        | ([range($path | length) | select(. as $i | $stdenv | index($path[$i]))] | first // ($path | length)) as $end
+        | $path[0:$end][]
+    ' "$tmp/env.json" | while read -r dir; do
+        for file in "$dir"/*; do
+            [[ -f $file && -x $file ]] && echo "${file##*/}"
+        done
+    done | sort -u >"$tmp/bins"
+
+    rm -f "$state_dir"/*.env "$state_dir"/*.bins "$state_dir"/*.gcroot
+    nix build --out-link "$cache.gcroot" "$(readlink -f "$tmp/profile")"
+    echo "$root" >"$state_dir/root"
+    mv "$tmp/bins" "$cache.bins"
+    mv "$tmp/env" "$cache.env"
+    rm -rf "$tmp"
+    exec {lock}>&-
+    sync_shims
+}
+
+# Creates a shim for every command of a cached dev shell whose flake still exists and removes all others.
+sync_shims() {
+    local self lock bins name shim
+    local -A names=()
+    self=$(readlink -f "${BASH_SOURCE[0]}")
+    mkdir -p "$DEV_SHIMS" "$DEV_STATE/roots"
+    exec {lock}>"$DEV_STATE/shims.lock"
+    flock "$lock"
+    for bins in "$DEV_STATE"/roots/*/*.bins; do
+        [[ -f ${bins%/*}/root && -f $(<"${bins%/*}/root")/flake.nix ]] || continue
+        while read -r name; do
+            names[$name]=1
+        done <"$bins"
+    done
+    unset 'names[dev]'
+    for name in "${!names[@]}"; do
+        [[ -L $DEV_SHIMS/$name ]] || ln -s "$self" "$DEV_SHIMS/$name"
+    done
+    for shim in "$DEV_SHIMS"/*; do
+        [[ -L $shim && -z ${names[${shim##*/}]-} ]] && rm -f "$shim"
+    done
+    exec {lock}>&-
+}
+
+# Prepares the dev shell of the nearest flake above $1 for commit_env and sets PATH to the shims,
+# its PATH and the rest of DEV_PATH.
+prepare_env() {
+    local entry line
+    local -a path=() result=()
+    DEV_NEXT_PATH='' DEV_NEXT_VARS='' DEV_NEXT_ENV=''
+    if find_root "$1"; then
+        find_cache
+        build_env
+        DEV_NEXT_ENV=$cache.env
+        { read -r line; eval "$line"; read -r line; eval "$line"; } <"$DEV_NEXT_ENV"
+    fi
+    IFS=: read -ra path <<<"$DEV_PATH"
+    [[ :$DEV_PATH: == *:"$DEV_SHIMS":* ]] || path=("$DEV_SHIMS" "${path[@]}")
+    for entry in "${path[@]}"; do
+        result+=("$entry")
+        [[ $entry == "$DEV_SHIMS" && -n $DEV_NEXT_PATH ]] && result+=("$DEV_NEXT_PATH")
+    done
+    PATH=$(IFS=:; echo "${result[*]}")
+}
+
+# Replaces the variables of the dev shell of a parent process with those prepared by prepare_env.
+# The variables of a dev shell may use any name, so this must run right before exec, from a function
+# without locals, once everything still needed is in the positional parameters.
+commit_env() {
+    # shellcheck disable=SC2086
+    unset ${DEV_FLAKE_VARS-} DEV_FLAKE_PATH DEV_FLAKE_VARS
+    [[ -n $DEV_NEXT_ENV ]] || return 0
+    # shellcheck disable=SC1090
+    source "$DEV_NEXT_ENV"
+    export DEV_FLAKE_PATH=$DEV_NEXT_PATH DEV_FLAKE_VARS=$DEV_NEXT_VARS
+}
+
+# Sets real to the executable named $1 in PATH, skipping the shims.
+find_real() {
+    local entry
+    local -a path=()
+    IFS=: read -ra path <<<"$PATH"
+    for entry in "${path[@]}"; do
+        [[ -z $entry || $entry == "$DEV_SHIMS" ]] && continue
+        real=$entry/$1
+        [[ -f $real && -x $real ]] && return
+    done
+    return 1
+}
+
+run_shim() {
+    prepare_env "$PWD"
+    find_real "${0##*/}" || die "${0##*/}: command not found"
+    set -- "$real" "$@"
+    commit_env
+    exec "$@"
+}
+
+cmd_exec() {
+    [[ $# -gt 0 ]] || die "usage: dev exec <cmd> [args...]"
+    prepare_env "$PWD"
+    commit_env
+    exec "$@"
+}
+
+cmd_which() {
+    [[ $# -eq 1 ]] || die "usage: dev which <cmd>"
+    prepare_env "$PWD"
+    find_real "$1" || die "$1: command not found"
+    echo "$real"
+}
+
+cmd_sync() {
+    local dir flake
+    local -a dirs=("$@")
+    [[ ${#dirs[@]} -gt 0 ]] || dirs=("$PWD")
+    for dir in "${dirs[@]}"; do
+        dir=$(readlink -f "$dir")
+        if find_root "$dir"; then
+            find_cache
+            build_env
+        fi
+        while read -r flake; do
+            root=${flake%/flake.nix}
+            find_cache
+            build_env
+        done < <(find "$dir" -maxdepth 3 \( -name .git -o -name node_modules \) -prune -o -name flake.nix -print)
+    done
+    sync_shims
+}
+
+if [[ ${0##*/} != dev ]]; then
+    run_shim "$@"
+fi
+case ${1-} in
+exec) shift; cmd_exec "$@" ;;
+which) shift; cmd_which "$@" ;;
+sync) shift; cmd_sync "$@" ;;
+*) die "usage: dev exec <cmd> [args...] | dev which <cmd> | dev sync [dir...]" ;;
+esac
